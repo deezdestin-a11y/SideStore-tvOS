@@ -1,0 +1,105 @@
+workflows:
+  build-apple-tv-controller:
+    name: Build Apple TV controller IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    environment:
+      xcode: latest
+      vars:
+        # Add GH_TOKEN in the Codemagic UI (Environment variables) if required by prepare-tv-binaries.py
+        SKIP_PROTOCOL_TESTS: "false"
+    triggering:
+      events:
+        - push
+        - pull_request
+      branch_patterns:
+        - pattern: tvos
+          include: true
+          source: true
+    cache:
+      cache_paths:
+        - $HOME/Library/Developer/Xcode/DerivedData
+        - Packages/TVPairCore/.build
+    scripts:
+      - name: Initialize submodules and patch SideSign
+        script: |
+          git submodule update --init --recursive
+          git -C Dependencies/SideSign apply "$CM_BUILD_DIR/patches/SideSign.patch"
+
+      - name: Toolchain info
+        script: |
+          mkdir -p artifacts
+          xcodebuild -version | tee artifacts/toolchain.txt
+          swift --version | tee -a artifacts/toolchain.txt
+
+      - name: Fetch and verify pinned binary releases
+        script: |
+          set -euo pipefail
+          python3 scripts/ci/prepare-tv-binaries.py
+
+      - name: Protocol tests
+        script: |
+          if [ "$SKIP_PROTOCOL_TESTS" != "true" ]; then
+            set -o pipefail
+            export TVPAIR_OPENSSL_CLI="$(brew --prefix openssl@3)/bin/openssl"
+            swift test --package-path Packages/TVPairCore 2>&1 | tee artifacts/protocol-tests.log
+          else
+            echo "Skipping protocol tests"
+          fi
+
+      - name: TVContainer transfer tests
+        script: |
+          if [ "$SKIP_PROTOCOL_TESTS" = "true" ]; then
+            set -o pipefail
+            swift test --package-path Packages/TVPairCore --filter 'TVContainer|TVOperationCoordinator' 2>&1 | tee artifacts/tvcontainer-tests.log
+          else
+            echo "Skipping TVContainer transfer tests"
+          fi
+
+      - name: TV library migration and isolation checks
+        script: |
+          set -euo pipefail
+          check_directory=$(mktemp -d)
+          xcrun momc 'AltStore/Core/Model/AltStore.xcdatamodeld/AltStore 17_7.xcdatamodel' "$check_directory/legacy.mom"
+          xcrun momc 'AltStore/Core/Model/AltStore.xcdatamodeld/AltStore 17_8.xcdatamodel' "$check_directory/current.mom"
+          xcrun swiftc Shared/TVLibrary.swift AltStore/Core/Protocols/Fetchable.swift scripts/ci/check-tv-libraries.swift -o "$check_directory/check-libraries"
+          "$check_directory/check-libraries" "$check_directory/legacy.mom" "$check_directory/current.mom" "$check_directory" | tee artifacts/library-tests.log
+
+      - name: Archive physical iPhone app without credentials
+        script: |
+          set -o pipefail
+          xcodebuild -project AltStore.xcodeproj -scheme SideStore -configuration Release \
+            -destination 'generic/platform=iOS' -sdk iphoneos -archivePath build/SideStoreTV.xcarchive \
+            -resultBundlePath artifacts/Archive.xcresult \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO archive 2>&1 | tee artifacts/archive.log
+
+      - name: Package unsigned IPA
+        script: |
+          set -euo pipefail
+          mkdir -p build/unsigned/Payload
+          cp -R build/SideStoreTV.xcarchive/Products/Applications/SideTVstore.app build/unsigned/Payload/
+          find build/unsigned/Payload -type d \( -name '*.framework' -o -name '*.appex' -o -name '*.app' \) -depth -print0 |
+            while IFS= read -r -d '' bundle; do
+              if codesign -d "$bundle" >/dev/null 2>&1; then codesign --remove-signature "$bundle"; fi
+              rm -rf "$bundle/_CodeSignature"
+              rm -f "$bundle/embedded.mobileprovision"
+            done
+          xcrun lipo -info build/unsigned/Payload/SideTVstore.app/SideTVstore | tee artifacts/architecture.txt
+          xcrun lipo build/unsigned/Payload/SideTVstore.app/SideTVstore -verify_arch arm64
+          xcrun vtool -show-build build/unsigned/Payload/SideTVstore.app/SideTVstore | tee -a artifacts/architecture.txt
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleSupportedPlatforms:0' build/unsigned/Payload/SideTVstore.app/Info.plist | grep -x iPhoneOS
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' build/unsigned/Payload/SideTVstore.app/Info.plist | grep -x SideTVstore
+          if codesign -d build/unsigned/Payload/SideTVstore.app >/dev/null 2>&1; then
+            echo 'Controller unexpectedly remains signed'; exit 1
+          fi
+          (cd build/unsigned && zip -qry ../../artifacts/SideTVstore-unsigned.zip Payload)
+          shasum -a 256 artifacts/SideTVstore-unsigned.zip > artifacts/SHA256SUMS.txt
+          echo 'Unsigned iPhone arm64 controller. Apply your own iOS signing/install process. CI does not validate installation on a physical Apple TV.' > artifacts/INSTALL.txt
+
+    artifacts:
+      - artifacts/SideTVstore-unsigned.zip
+      
+      - artifacts/SHA256SUMS.txt
+      - artifacts/INSTALL.txt
+      - artifacts/**/*
